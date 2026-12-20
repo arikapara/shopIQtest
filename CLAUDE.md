@@ -27,7 +27,7 @@ Hard rules, from the approved blueprint:
 | Scope enforcement (`shopiq/scope.py`) | Built. Each agent sees only its approved tools. Other calls raise `ToolNotAllowed`. |
 | ShopSavvy adapter (`shopiq/shopsavvy.py`) | Built, not run live. Reads `SHOPSAVVY_API_KEY`. |
 | Synthetic source (`shopiq/sources.py`) | Built. Fixed fake data, labelled synthetic. Default for tests. |
-| Tests | 36 passing. Run from the project root (see below). |
+| Tests | 60 passing. Run from the project root (see below). |
 | Browser prototype | Built as an artifact. Same logic ported to JavaScript. Not executed or tested. Demo only. |
 
 ## Architecture
@@ -116,7 +116,7 @@ README.md
 
 ```bash
 cd shopiq
-python -m unittest discover -s tests -v        # 36 tests, no network, no key needed
+python -m unittest discover -s tests -v        # 60 tests, no network, no key needed
 python -m shopiq "wireless headphones" --budget 300   # synthetic data
 
 # Live, on your machine only, after setting the key:
@@ -167,3 +167,10 @@ Added from the Lesson 9 layer kit rules, applied directly (the kit zip was not s
 - Sample nights: `nights/night1.csv` to `night4.csv`. Night 2 repeats night 1 (all duplicates); night 4 has two bad rows (quarantined).
 - Not built: the Autopilot GUI tab, notifications, and a scheduler. A scheduled run can call the command above (for example with Windows Task Scheduler).
 - Tests: `tests/test_wake.py`.
+
+## Public watch page (Render)
+
+- Entry point: `python -m shopiq.web`. Serves a read-only page on `$PORT` (default 8000) and runs a mock wake every `WAKE_EVERY_HOURS` (default 3).
+- Storage: set `SHOPIQ_HOME` to a folder that persists. On Render's free plan, files reset on restart and the service sleeps when idle, so the wake only runs while the service is awake.
+- The page shows the wake log, the latest digest and alerts. It never changes data, sends or buys anything.
+- Data: mock only. Live ShopSavvy is not wired into the web page.
