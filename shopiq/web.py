@@ -9,6 +9,8 @@ Set SHOPIQ_HOME to a persistent folder on Render, so state survives restarts.
 
 from __future__ import annotations
 
+import asyncio
+import hmac
 import html
 import json
 import os
@@ -16,9 +18,12 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs
 
 from shopiq.wake import ROOT, ensure_folders, run_wake
-from shopiq.__main__ import build_source
+from shopiq.__main__ import build_source, render
+from shopiq.orchestrator import Orchestrator
+from shopiq.sources import SyntheticSource
 
 HOME = Path(os.environ.get("SHOPIQ_HOME", ROOT))
 WAKE_EVERY_HOURS = float(os.environ.get("WAKE_EVERY_HOURS", "3"))
@@ -96,20 +101,111 @@ pre {{ white-space: pre-wrap; font-size: 13px; margin: 0; }}
 </main></body></html>"""
 
 
+MAX_QUERY_CHARS = 100
+
+
+def search_enabled() -> bool:
+    return bool(os.environ.get("SEARCH_PASSWORD"))
+
+
+def check_password(given: str) -> bool:
+    """Constant-time compare. Search stays off entirely when SEARCH_PASSWORD is not set."""
+    expected = os.environ.get("SEARCH_PASSWORD", "")
+    return bool(expected) and hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8"))
+
+
+def run_search(query: str, cap: float) -> str:
+    """Full orchestration (research, price, quality, merge) on SYNTHETIC data only.
+
+    Live ShopSavvy is deliberately not reachable from the public page.
+    """
+    report = asyncio.run(Orchestrator(SyntheticSource(), cap=cap).run(query))
+    return render(report)
+
+
+SEARCH_FORM = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ShopIQ search</title>
+<style>
+body {{ font-family: system-ui, sans-serif; margin: 0; background: #f7f7f8; color: #14161c; }}
+header {{ background: #fff; border-bottom: 1px solid #e3e5ea; padding: 14px 24px; }}
+main {{ max-width: 760px; margin: 0 auto; padding: 24px; display: grid; gap: 18px; }}
+.card {{ background: #fff; border: 1px solid #e3e5ea; border-radius: 10px; padding: 16px; }}
+label {{ display: block; font-size: 13px; margin: 10px 0 4px; }}
+input {{ width: 100%; box-sizing: border-box; padding: 8px; font-size: 14px; }}
+button {{ margin-top: 14px; padding: 9px 16px; font-size: 14px; }}
+pre {{ white-space: pre-wrap; font-size: 13px; margin: 0; }}
+.note {{ color: #6b7180; font-size: 13px; }}
+</style></head>
+<body>
+<header><strong>ShopIQ search</strong> <span class="note">· synthetic data · search only, nothing is bought</span></header>
+<main>
+<section class="card">
+<form method="post" action="/search">
+<label for="q">What are you looking for?</label>
+<input id="q" name="q" maxlength="{max_chars}" required value="{query}">
+<label for="cap">Hard cap per item, USD (max 200)</label>
+<input id="cap" name="cap" type="number" min="1" max="200" step="0.01" value="{cap}" required>
+<label for="pw">Password</label>
+<input id="pw" name="password" type="password" required>
+<button type="submit">Search</button>
+</form>
+</section>
+{result}
+</main></body></html>"""
+
+
+def render_search_page(query: str = "", cap: str = "200", result: str = "") -> str:
+    block = f'<section class="card"><h3>Result</h3><pre>{html.escape(result)}</pre></section>' if result else ""
+    return SEARCH_FORM.format(max_chars=MAX_QUERY_CHARS, query=html.escape(query),
+                              cap=html.escape(cap), result=block)
+
+
 class Handler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:  # noqa: N802 (stdlib name)
-        if self.path not in ("/", "/index.html"):
-            self.send_error(404)
-            return
-        body = render_page().encode("utf-8")
-        self.send_response(200)
+    def _send(self, code: int, body: bytes) -> None:
+        self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, fmt, *args):  # keep logs short
+    def do_GET(self) -> None:  # noqa: N802 (stdlib name)
+        if self.path in ("/", "/index.html"):
+            self._send(200, render_page().encode("utf-8"))
+        elif self.path == "/search":
+            if not search_enabled():
+                self.send_error(404)
+                return
+            self._send(200, render_search_page().encode("utf-8"))
+        else:
+            self.send_error(404)
+
+    def do_POST(self) -> None:  # noqa: N802
+        if self.path != "/search" or not search_enabled():
+            self.send_error(404)
+            return
+        length = min(int(self.headers.get("Content-Length", "0") or 0), 4096)
+        form = parse_qs(self.rfile.read(length).decode("utf-8", errors="replace"))
+        query = form.get("q", [""])[0].strip()
+        cap_text = form.get("cap", ["200"])[0].strip()
+        password = form.get("password", [""])[0]
+
+        if not check_password(password):
+            self._send(403, render_search_page(query, cap_text, "Wrong password.").encode("utf-8"))
+            return
+        try:
+            cap = float(cap_text)
+        except ValueError:
+            cap = -1
+        if not query or len(query) > MAX_QUERY_CHARS or not (0 < cap <= 200):
+            msg = f"Enter a search of 1 to {MAX_QUERY_CHARS} characters and a cap between 1 and 200 USD."
+            self._send(400, render_search_page(query, cap_text, msg).encode("utf-8"))
+            return
+        result = run_search(query, cap)
+        self._send(200, render_search_page(query, cap_text, result).encode("utf-8"))
+
+    def log_message(self, fmt, *args):  # keep logs short; never logs request bodies
         print(fmt % args, flush=True)
 
 
